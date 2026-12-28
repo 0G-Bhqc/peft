@@ -140,23 +140,31 @@ def _filter_state_dict_for_adapter_name(
 ) -> dict[str, torch.Tensor]:
     """Filter the state dict to remove keys that correspond to the unwanted adapter.
 
-    A key is dropped if it ends with an unwanted adapter name, or if the segment immediately after a tuner prefix (e.g.
-    `lora_A`, `lora_B`, `ia3_l`) is an unwanted adapter name. Both checks are needed: the suffix check covers
-    adapter-keyed entries whose container is not a parameter or buffer, thus not part of the structural prefixes (the
-    SHiRA indices live in a plain dict on the layer), while the positional check avoids dropping the selected adapter's
-    tensors when an unwanted adapter's *name* happens to equal a base-model module path segment (e.g. an adapter called
-    "mlp"). Keys outside any tuner prefix are kept unless they end with an unwanted adapter name; auxiliary modules
-    such as `modules_to_save` are resolved per adapter downstream.
+    A key is dropped if it is keyed directly by an unwanted adapter name (e.g. the SHiRA `shira_indices.<adapter>`
+    entries, which live in a plain dict on the layer), or if the segment immediately after a tuner prefix (e.g.
+    `lora_A`, `lora_B`, `ia3_l`) is an unwanted adapter name. Parameter and buffer keys are never matched by the
+    suffix check: their last segment is the parameter/buffer name (e.g. `.weight`, `.bias`), which can coincide with
+    an unwanted adapter's name (a sibling adapter literally called "weight" or "bias"). The positional check is what
+    decides which adapter a parameter belongs to, and it also avoids dropping the selected adapter's tensors when an
+    unwanted adapter's *name* happens to equal a base-model module path segment (e.g. an adapter called "mlp"). Keys
+    outside any tuner prefix that are not parameter keys are kept unless they end with an unwanted adapter name;
+    auxiliary modules such as `modules_to_save` hold parameters too and are resolved per adapter downstream.
     """
     # avoid circular import
     from peft.tuners.tuners_utils import _get_tuner_state_dict_key_prefixes
 
     prefixes = _get_tuner_state_dict_key_prefixes(model)
     unwanted = set(unwanted_adapter_names)
+    # Parameter/buffer keys carry the parameter/buffer name as their last segment, which may equal an unwanted
+    # adapter's name, hence they must be excluded from the suffix check below.
+    parameter_or_buffer_keys = {name for name, _ in model.named_parameters()} | {
+        name for name, _ in model.named_buffers(recurse=True, remove_duplicate=False)
+    }
 
     filtered_state_dict = {}
     for key, value in state_dict.items():
-        if any(key.endswith(f".{adapter_name}") for adapter_name in unwanted):
+        if key not in parameter_or_buffer_keys and any(key.endswith(f".{adapter_name}") for adapter_name in unwanted):
+            # The key is keyed directly by an unwanted adapter name (plain-dict entry, e.g. `shira_indices.<adapter>`).
             continue
 
         keep = True

@@ -8330,6 +8330,170 @@ class TestAdapterNameCollisionFiltering:
             weight = model.get_submodule(module_name)["lora_A"].weight
             assert torch.equal(lora_a_state_dict[key], weight)
 
+    def test_sibling_adapter_named_weight_or_bias_keeps_default_lora_tensors(self):
+        # Bug-fix regression for https://github.com/huggingface/peft/issues/4401: the suffix check of the
+        # adapter-name filter matched the parameter name of a `.weight` / `.bias` key against an unwanted
+        # adapter of the same name, so having a sibling adapter called "weight" (or "bias") dropped every
+        # parameter key of the selected adapter. LoRA ended up saving 0 of 4 tensors.
+        class Net(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin0 = nn.Linear(16, 16)
+                self.mlp = nn.Linear(16, 16)
+
+        for sibling in ("weight", "bias"):
+            torch.manual_seed(0)
+            model = get_peft_model(
+                Net(),
+                LoraConfig(
+                    r=4, lora_alpha=8, target_modules=["lin0", "mlp"], lora_dropout=0.0, init_lora_weights=False
+                ),
+            )
+            model.add_adapter(
+                sibling,
+                LoraConfig(r=4, lora_alpha=8, target_modules=["lin0"], lora_dropout=0.0, init_lora_weights=False),
+            )
+
+            state_dict = get_peft_model_state_dict(model, adapter_name="default")
+            assert set(state_dict.keys()) == {
+                "base_model.model.lin0.lora_A.weight",
+                "base_model.model.lin0.lora_B.weight",
+                "base_model.model.mlp.lora_A.weight",
+                "base_model.model.mlp.lora_B.weight",
+            }, f"sibling adapter {sibling!r} dropped the selected adapter's tensors"
+            # Value attribution: the kept tensors must belong to the selected "default" adapter.
+            for key in state_dict:
+                module_name = key.rpartition(".")[0]
+                weight = model.get_submodule(module_name)["default"].weight
+                assert torch.equal(state_dict[key], weight)
+
+    def test_sibling_adapter_named_weight_keeps_default_oft_tensors(self):
+        # Bug-fix regression for #4401: OFT used to save 0 of 2 expected tensors when a sibling adapter was
+        # named "weight".
+        class Net(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin0 = nn.Linear(16, 16)
+                self.lin1 = nn.Linear(16, 16)
+
+        torch.manual_seed(0)
+        model = get_peft_model(Net(), OFTConfig(target_modules=["lin0"], r=0, oft_block_size=2))
+        model.add_adapter("weight", OFTConfig(target_modules=["lin1"], r=0, oft_block_size=2))
+
+        state_dict = get_peft_model_state_dict(model, adapter_name="default")
+        assert set(state_dict.keys()) == {"base_model.model.lin0.oft_R.weight"}
+
+    def test_save_load_round_trip_with_sibling_adapter_named_weight(self, tmp_path):
+        # End-to-end regression for #4401: saving the "default" adapter while a sibling adapter is named
+        # "weight" must keep all four LoRA tensors and reproduce the model output after reload.
+        class Net(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin1 = nn.Linear(8, 8)
+                self.lin2 = nn.Linear(8, 4)
+
+            def forward(self, x):
+                return self.lin2(torch.relu(self.lin1(x)))
+
+        torch.manual_seed(0)
+        base = Net().eval()
+        base_state = copy.deepcopy(base.state_dict())
+        config = LoraConfig(
+            target_modules=["lin1", "lin2"], lora_dropout=0.0, init_lora_weights=False
+        )
+        model = get_peft_model(base, config)
+        model.add_adapter(
+            "weight", LoraConfig(target_modules=["lin1", "lin2"], lora_dropout=0.0, init_lora_weights=False)
+        )
+        model.eval()
+
+        x = torch.randn(3, 8)
+        with torch.no_grad():
+            expected = model(x)
+
+        before = {n: p.detach().clone() for n, p in get_peft_model_state_dict(model, adapter_name="default").items()}
+        assert set(before) == {
+            "base_model.model.lin1.lora_A.weight",
+            "base_model.model.lin1.lora_B.weight",
+            "base_model.model.lin2.lora_A.weight",
+            "base_model.model.lin2.lora_B.weight",
+        }
+
+        model.save_pretrained(str(tmp_path), selected_adapters=["default"])
+
+        fresh_base = Net().eval()
+        fresh_base.load_state_dict(base_state)
+        reloaded = PeftModel.from_pretrained(fresh_base, str(tmp_path), adapter_name="default").eval()
+        after = {n: p.detach().clone() for n, p in get_peft_model_state_dict(reloaded, adapter_name="default").items()}
+        assert set(after) == set(before)
+        for k in before:
+            assert torch.equal(before[k], after[k]), f"weight for {k} changed across save/load"
+
+        with torch.no_grad():
+            actual = reloaded(x)
+        assert torch.allclose(expected, actual, atol=1e-5, rtol=1e-5)
+
+    def test_modules_to_save_with_sibling_adapter_named_weight_or_bias(self):
+        # Regression for #4401 [additional findings]: with `modules_to_save`, LoRA, OFT and IA³ raised a
+        # `KeyError` when a sibling adapter was named "weight" (the `modules_to_save.<adapter>.weight` keys
+        # were dropped by the suffix check). All three must return their normal state dict instead.
+        class Net(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin0 = nn.Linear(16, 16)
+                self.lin1 = nn.Linear(16, 16)
+
+        cases = [
+            (
+                LoraConfig,
+                {"target_modules": ["lin0"], "modules_to_save": ["lin1"]},
+                {"base_model.model.lin0.lora_A.weight", "base_model.model.lin0.lora_B.weight"},
+            ),
+            (
+                OFTConfig,
+                {"target_modules": ["lin0"], "modules_to_save": ["lin1"], "oft_block_size": 2},
+                {"base_model.model.lin0.oft_R.weight"},
+            ),
+            (
+                IA3Config,
+                {"target_modules": ["lin0"], "modules_to_save": ["lin1"], "feedforward_modules": ["lin0"]},
+                {"base_model.model.lin0.ia3_l"},
+            ),
+        ]
+        for config_cls, kwargs, tuner_keys in cases:
+            for sibling in ("weight", "bias"):
+                torch.manual_seed(0)
+                model = get_peft_model(Net(), config_cls(**kwargs))
+                model.add_adapter(sibling, config_cls(**kwargs))
+
+                state_dict = get_peft_model_state_dict(model, adapter_name="default")
+                assert set(state_dict.keys()) == tuner_keys | {
+                    "base_model.model.lin1.bias",
+                    "base_model.model.lin1.weight",
+                }, f"{config_cls.__name__} with sibling {sibling!r} lost its modules_to_save weights"
+
+    def test_filter_does_not_treat_parameter_names_as_adapter_names(self, mlp_net):
+        # Direct test of the adapter-name filter: a parameter key of the selected adapter must survive even
+        # when an unwanted adapter is named like the parameter (e.g. "weight"), while a plain-dict entry that
+        # really is keyed by that adapter name (the SHiRA indices) must still be filtered out.
+        from peft.utils.save_and_load import _filter_state_dict_for_adapter_name
+
+        torch.manual_seed(0)
+        model = get_peft_model(mlp_net, LoraConfig(r=4, lora_alpha=8, target_modules=["lin0"], lora_dropout=0.0))
+        model.add_adapter("weight", LoraConfig(r=4, lora_alpha=8, target_modules=["lin0"], lora_dropout=0.0))
+
+        state_dict = {
+            "base_model.model.lin0.lora_A.default.weight": torch.randn(2, 2),
+            "base_model.model.lin0.lora_A.weight.weight": torch.randn(2, 2),
+            "base_model.model.lin0.shira_indices.default": torch.randn(2),
+            "base_model.model.lin0.shira_indices.weight": torch.randn(2),
+        }
+        filtered = _filter_state_dict_for_adapter_name(state_dict, ["weight"], model)
+        assert set(filtered.keys()) == {
+            "base_model.model.lin0.lora_A.default.weight",
+            "base_model.model.lin0.shira_indices.default",
+        }
+
 
 class TestActivationSteeringInitialization:
     @pytest.fixture
